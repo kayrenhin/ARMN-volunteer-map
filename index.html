@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ARMN volunteer map</title>
-<meta name="claude:search" content="Interactive web map of Arlington Regional Master Naturalists volunteer hours by site, activity and month in Northern Virginia. Filter by type of work, year, activity, jurisdiction or month, tap a circle for site detail, and load a new Excel export to refresh the data. A Streams view draws stream lines by hours of monitoring and cleanup, with county monitoring stations.">
+<meta name="claude:search" content="Interactive web map of Arlington Regional Master Naturalists volunteer hours by site, activity and month in Northern Virginia. Filter by type of work, year, quarter, activity, jurisdiction or month, tap a circle for site detail, and load a new Excel export to refresh the data. A Streams view draws stream lines by hours of monitoring and cleanup, with county monitoring stations.">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;800&display=swap">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 <link rel="stylesheet" href="style.css">
@@ -19,6 +19,7 @@
 <section id="filters" aria-label="Filters">
   <div id="groups" role="group" aria-label="Type of work"></div>
   <label>Year <select id="year"></select></label>
+  <div id="quarters" role="group" aria-label="Quarter"></div>
   <label id="l-activity">Activity <select id="activity"></select></label>
   <label><span id="l-area">Jurisdiction</span> <select id="jurisdiction"></select></label>
   <button id="reset" type="button">Clear filters</button>
@@ -50,11 +51,12 @@
   <div id="offlist"></div>
 </section>
 
-<details id="update">
+<!-- Hidden for visitors. app.js section 7 shows it only to the map's owner. -->
+<details id="update" hidden>
   <summary>Update with a new export</summary>
   <div class="cols">
     <div>
-      <p>Choose the Excel or CSV export from the volunteer system. Its years are added to the map; years already here are refreshed. It is read on this device; volunteer names are replaced with random numbers before anything is saved.</p>
+      <p>Choose the Excel or CSV export from the volunteer system. New quarters are added to the map; quarters already here are refreshed. A year-to-date export is best, because it also picks up hours logged late. It is read on this device; volunteer names are replaced with random numbers before anything is saved.</p>
       <label class="file">Export file <input id="file" type="file" accept=".xlsx,.xls,.csv"></label>
       <p id="status" role="status"></p>
       <div id="yearpick"></div>
@@ -67,7 +69,7 @@
   </div>
 </details>
 
-<footer>Site positions come from street addresses; those marked “approximate” should be checked. Streets and water: DC GIS; lower Potomac © OpenStreetMap contributors. Boundaries: US Census Bureau. Streams: USGS National Hydrography Dataset. Station positions: Arlington County.</footer>
+<footer>Site positions come from street addresses; those marked “approximate” should be checked. Streets and water: DC GIS; street map and lower Potomac © OpenStreetMap contributors. Boundaries: US Census Bureau. Streams: USGS National Hydrography Dataset. Station positions: Arlington County.</footer>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script src="convert.js"></script>

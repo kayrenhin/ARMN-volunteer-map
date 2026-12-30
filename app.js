@@ -34,7 +34,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';'
 
 let data, siteLists, sites, siteByName;       // filled in by start()
 let maxHours = 1;                  // hours at the busiest site: fixes the circle scale (see setScale)
-const pick = { groups: new Set(Object.keys(COLORS)), activity: '', jurisdiction: '', year: '', month: '' };
+const pick = { groups: new Set(Object.keys(COLORS)), activity: '', jurisdiction: '', year: '', quarters: new Set(), month: '' };   // no quarter picked = all
 
 /* 2. Load files ----------------------------------------------------------- */
 const get = (file, kind) => fetch(file).then(r => { if (!r.ok) throw new Error(file + ' did not load'); return r[kind](); });
@@ -54,9 +54,13 @@ async function start() {
 // Switch the page to a data set (the shipped file, a saved update, or a file just chosen)
 function use(next) {
   data = next;
-  if (!data.years) {                 // data saved before the year filter existed: one export
-    data.years = {};
-    for (const r of data.rows) (data.years[r[0].slice(0, 4)] ??= { first: data.first, last: data.last, entries: 0 }).entries += r[5];
+  if (!data.quarters) {              // data.json made before the quarter filter existed
+    data.quarters = {};
+    for (const r of data.rows) {
+      const y = data.years?.[r[0].slice(0, 4)] ?? data, [a, z] = [r[0] + '-01', r[0] + '-' + new Date(r[0].slice(0, 4), r[0].slice(5), 0).getDate()];
+      const q = data.quarters[quarterOf(r[0])] ??= { first: '9999', last: '0', entries: 0, batch: y.batch ?? 0 };
+      q.first = [q.first, a > y.first ? a : y.first].sort()[0]; q.last = [q.last, z < y.last ? z : y.last].sort()[1]; q.entries += r[5];
+    }
   }
   setView();
 }
@@ -69,7 +73,7 @@ function setView() {
   const t = view === 'streams' ? data.streams ?? { places: [], activities: [], rows: [] } : data;
   data.kinds = t.activities;
   data.table = t.rows.map(([month, place, activity, volunteer, hours, entries]) => ({
-    month, year: month.slice(0, 4), place: t.places[place], activity: t.activities[activity].name,
+    month, year: month.slice(0, 4), quarter: quarterOf(month), place: t.places[place], activity: t.activities[activity].name,
     group: t.activities[activity].group, volunteer, hours, entries
   }));
   Object.assign(pick, { groups: new Set(Object.keys(COLORS)), activity: '', jurisdiction: '' });
@@ -79,11 +83,15 @@ function setView() {
   $('l-activity').hidden = view === 'streams';
   for (const v in VIEWS) $('v-' + v).toggleAttribute('aria-current', v === view);
   map.closePopup();
-  if (!data.years[pick.year]) pick.year = '';
+  if (!yearsIn(data).includes(pick.year)) pick.year = '';
+
   pick.month = '';
   setScale(); fillSelects();
   draw();
 }
+
+const yearsIn = d => [...new Set(Object.keys(d.quarters).map(q => q.slice(0, 4)))].sort();
+const inPeriod = q => (!pick.year || q.startsWith(pick.year)) && (!pick.quarters.size || pick.quarters.has(q.slice(5)));   // q like "2025 Q2"
 
 // Circle scale. One year: the busiest site in ANY single year, so years can be compared by eye.
 function setScale() {
@@ -137,11 +145,11 @@ const keep = (r, skip) =>
   (skip === 'groups' || pick.groups.has(r.group)) &&
   (!pick.activity || r.activity === pick.activity) &&
   (!pick.jurisdiction || siteByName.get(r.place)?.[V.area] === pick.jurisdiction) &&
-  (skip === 'year' || !pick.year || r.year === pick.year) &&
+  inPeriod(r.quarter) &&
   (skip === 'month' || !pick.month || r.month === pick.month);
 // Volunteers can only be counted within one export, because the random numbers change each time.
-// Returns null when the rows mix years that came from different exports.
-const people = rows => new Set(rows.map(r => data.years[r.year].batch ?? 0)).size > 1 ? null : new Set(rows.map(r => r.volunteer)).size;
+// Returns null when the rows mix quarters that came from different exports.
+const people = rows => new Set(rows.map(r => data.quarters[r.quarter].batch ?? 0)).size > 1 ? null : new Set(rows.map(r => r.volunteer)).size;
 const ranked = m => [...m].sort((a, b) => b[1] - a[1]);
 const splitBar = (rows, full) => {           // bar split by type of work; full = hours that fill the width
   const g = sum(rows, r => r.group);
@@ -162,9 +170,9 @@ function draw() {
   const mappedHours = mapped.reduce((s, x) => s + x[1], 0);
 
   const date = d => { const [y, m, day] = d.split('-'); return `${MONTHS[m - 1]} ${+day}, ${y}`; };
-  const span = Object.entries(data.years).filter(([y]) => !pick.year || y === pick.year).map(x => x[1]);
-  $('period').textContent = `${date(span.map(y => y.first).sort()[0])} to ${date(span.map(y => y.last).sort().at(-1))}. ${V.note}`;
-  $('figures').innerHTML = [['Hours', num(total)], people(rows) === null ? ['Volunteers (pick a year)', '–'] : ['Volunteers', num(people(rows))], [V.count, view === 'streams' ? new Set(mapped.map(([p]) => siteByName.get(p).stream)).size : mapped.length],
+  const span = Object.entries(data.quarters).filter(([q]) => inPeriod(q)).map(x => x[1]);
+  $('period').textContent = `${date(span.map(y => y.first).sort()[0])} to ${date(span.map(y => y.last).sort().at(-1))}${pick.quarters.size ? `, ${[...pick.quarters].sort().join(' and ').replace(/ and (?=.* and )/g, ', ')} only` : ''}. ${V.note}`;
+  $('figures').innerHTML = [['Hours', num(total)], people(rows) === null ? [`Volunteers (pick a ${pick.year ? 'quarter' : 'year'})`, '–'] : ['Volunteers', num(people(rows))], [V.count, view === 'streams' ? new Set(mapped.map(([p]) => siteByName.get(p).stream)).size : mapped.length],
     [V.share, total ? Math.round(mappedHours / total * 100) + '%' : '0%']]
     .map(([t, d]) => `<div><dt>${t}</dt><dd>${d}</dd></div>`).join('');
 
@@ -256,9 +264,9 @@ function showStream(name) {
 
 // One bar per year when several years are showing, otherwise one bar per month
 function drawTime() {
-  const years = Object.keys(data.years).sort(), byYear = !pick.year && years.length > 1, unit = byYear ? 'year' : 'month';
+  const years = yearsIn(data), byYear = !pick.year && years.length > 1, unit = byYear ? 'year' : 'month';
   const rows = data.table.filter(r => keep(r, 'month'));
-  const bars = byYear ? years : [...new Set(data.table.filter(r => !pick.year || r.year === pick.year).map(r => r.month))].sort();
+  const bars = byYear ? years : [...new Set(data.table.filter(r => inPeriod(r.quarter)).map(r => r.month))].sort();
   const totals = sum(rows, r => r[unit]), top = Math.max(1, ...totals.values());
   $('charttitle').textContent = byYear ? 'Hours by year' : `Hours by month, ${pick.year || years[0]}`;
   $('charthint').textContent = byYear ? 'Select a year to see its months.' : 'Select a month to filter the map.';
@@ -294,7 +302,8 @@ function fillSelects() {
     el.innerHTML = `<option value="">${first}</option>` + list.sort().map(x => `<option>${esc(x)}</option>`).join('');
     el.value = value;
   };
-  fill($('year'), 'All years', Object.keys(data.years), pick.year);
+  fill($('year'), 'All years', yearsIn(data), pick.year);
+  drawQuarters();
   fill($('activity'), 'All activities', data.kinds.filter(a => pick.groups.has(a.group)).map(a => a.name), pick.activity);
   fill($('jurisdiction'), V.areaAll, [...new Set(sites.map(s => s[V.area]))], pick.jurisdiction);
   $('groups').innerHTML = Object.entries(COLORS).map(([g, c]) =>
@@ -310,7 +319,19 @@ $('groups').onclick = e => {
 };
 $('activity').onchange = e => { pick.activity = e.target.value; draw(); };
 $('jurisdiction').onchange = e => { pick.jurisdiction = e.target.value; draw(); };
-function pickYear(y) { pick.year = y; pick.month = ''; $('year').value = y; setScale(); draw(); }
+// Quarter slicer: click one or several; click again to release. None pressed means the whole period.
+function drawQuarters() {
+  const have = new Set(Object.keys(data.quarters).filter(q => !pick.year || q.startsWith(pick.year)).map(q => q.slice(5)));
+  for (const q of pick.quarters) if (!have.has(q)) pick.quarters.delete(q);
+  $('quarters').innerHTML = ['Q1', 'Q2', 'Q3', 'Q4'].map(q =>
+    `<button type="button" id="b${q}" data-quarter="${q}" aria-pressed="${pick.quarters.has(q)}" ${have.has(q) ? '' : 'disabled title="No data"'}>${q}</button>`).join('');
+}
+$('quarters').onclick = e => {
+  const q = e.target.closest('button')?.dataset.quarter; if (!q) return;
+  pick.quarters.has(q) ? pick.quarters.delete(q) : pick.quarters.add(q);
+  pick.month = ''; drawQuarters(); draw(); $('b' + q).focus();
+};
+function pickYear(y) { pick.year = y; pick.month = ''; $('year').value = y; drawQuarters(); setScale(); draw(); }
 $('year').onchange = e => pickYear(e.target.value);
 $('months').onclick = e => {
   const { year, month } = e.target.closest('button')?.dataset ?? {};
@@ -318,7 +339,7 @@ $('months').onclick = e => {
   if (month) { pick.month = pick.month === month ? '' : month; draw(); $('t' + month)?.focus(); }
 };
 $('reset').onclick = () => {
-  Object.assign(pick, { groups: new Set(Object.keys(COLORS)), activity: '', jurisdiction: '', year: '', month: '' });
+  Object.assign(pick, { groups: new Set(Object.keys(COLORS)), activity: '', jurisdiction: '', year: '', quarters: new Set(), month: '' });
   $('search').value = ''; setScale(); fillSelects(); draw();
 };
 $('search').oninput = () => draw();
@@ -340,7 +361,9 @@ $('home').onclick = () => { map.closePopup(); map.fitBounds(HOME_VIEW); };
 $('all').onclick = () => { map.closePopup(); map.fitBounds(REGION_VIEW); };
 new ResizeObserver(() => map.invalidateSize()).observe($('map'));
 
-/* 7. Updating ----------------------------------------------------------------------- */
+/* 7. Updating -----------------------------------------------------------------------
+   Visitors never see this panel. It appears in two places only: the private Claude copy, for people
+   who can edit it, and a copy run on your own computer with "python -m http.server". */
 let pending = null, store = null, before = null;     // before = the data on the map when a file was chosen
 
 $('file').onchange = async e => {
@@ -350,7 +373,7 @@ $('file').onchange = async e => {
     await loadExcelReader();
     const result = convert(readWorkbook(XLSX, await file.arrayBuffer()), siteLists.all, file.name, siteLists.streams);
     before ??= data;
-    chooseYears(result.data);
+    chooseQuarters(result.data);
     $('status').textContent += ` ${num(result.skipped)} rows in the file were left out (training, chapter admin or incomplete).`;
     $('report').innerHTML = result.unmatched.length ? `<h2>Places typed in the export but not in sites.csv</h2>
       <p>Add a row, or an alias on an existing row, for any that matter. This list is not saved.</p>
@@ -358,19 +381,19 @@ $('file').onchange = async e => {
   } catch (err) { $('status').textContent = 'That file could not be used. ' + err.message; }
 };
 
-// One tick box per year in the file. A year starts unticked when the file holds under half the hours
-// already on the map, because that is usually a few stray entries and not the whole year.
-function chooseYears(fresh) {
-  const total = (d, y) => d.rows.reduce((s, r) => s + (r[0].startsWith(y) ? r[4] : 0), 0);
-  const list = Object.keys(fresh.years).sort().map(y => ({ y, now: total(before, y), next: total(fresh, y) }));
+// One tick box per quarter in the file. A quarter starts unticked when the file holds under half the hours
+// already on the map, because that is usually a few stray entries and not the whole quarter.
+function chooseQuarters(fresh) {
+  const total = (d, y) => d.rows.reduce((s, r) => s + (quarterOf(r[0]) === y ? r[4] : 0), 0);
+  const list = Object.keys(fresh.quarters).sort().map(y => ({ y, now: total(before, y), next: total(fresh, y) }));
   $('yearpick').innerHTML = list.map(({ y, now, next }) => `<label><input type="checkbox" value="${y}" ${next >= now / 2 ? 'checked' : ''}>
     <span>${now ? `Replace ${y}: ${num(now)} h now, ${num(next)} h in this file` : `Add ${y}: ${num(next)} h`}</span></label>`).join('');
   const apply = () => {
     const chosen = new Set([...$('yearpick').querySelectorAll(':checked')].map(c => c.value));
-    pending = chosen.size ? mergeYears(before, fresh, chosen) : null;
+    pending = chosen.size ? mergeQuarters(before, fresh, chosen) : null;
     use(pending ? structuredClone(pending) : before);
     $('actions').hidden = !pending;
-    $('status').textContent = pending ? 'Showing the result on this screen only.' : 'No year is ticked, so nothing changes.';
+    $('status').textContent = pending ? 'Showing the result on this screen only.' : 'No quarter is ticked, so nothing changes.';
   };
   $('yearpick').onchange = apply;
   apply();
@@ -408,7 +431,7 @@ async function connectStore() {
   if (!window.claude) return;
   store = await claude.use('db'); if (!store) return;
   const user = await claude.use('user');
-  if (user && await user.canEdit()) $('publish').hidden = false;
+  if (user && await user.canEdit()) $('publish').hidden = $('update').hidden = false;
   let shown = '';
   store.doc('dataset/current').onSnapshot(async snap => {
     const c = snap.data(); if (!c || c.version === shown || pending) return;
@@ -435,5 +458,11 @@ $('publish').onclick = async () => {
   } catch (e) { $('status').textContent = 'Not saved: ' + (e.message ?? e.code); }
   $('publish').disabled = false;
 };
+
+// Public website: take the panel out of the page altogether
+if (!window.claude) {
+  if (['localhost', '127.0.0.1'].includes(location.hostname)) $('update').hidden = false;
+  else $('update').remove();
+}
 
 start();

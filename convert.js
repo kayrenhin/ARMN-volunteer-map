@@ -17,6 +17,9 @@ function norm(text) {
     .replace(/\bft\b/g, 'fort');
 }
 
+// '2025-05' or '2025-05-17' -> '2025 Q2' (calendar quarters)
+const quarterOf = date => date.slice(0, 4) + ' Q' + Math.ceil(date.slice(5, 7) / 3);
+
 // Small CSV reader for sites.csv (no quoted commas allowed in that file)
 function readCsv(text) {
   const [head, ...lines] = text.trim().split(/\r?\n/).map(line => line.split(','));
@@ -98,11 +101,11 @@ function convert(rows, sites, sourceName, streams = []) {
   const streamAliases = streams.flatMap(s => s.aliases.split('|').map(a =>
     ({ text: norm(a), site: s.name, stream: s.stream, exact: !!s.lat }))).sort((a, b) => b.text.length - a.text.length);
   const index = (list, value) => { let i = list.indexOf(value); if (i < 0) i = list.push(value) - 1; return i; };
-  const years = {};                                 // per year: first day, last day, number of entries
+  const quarters = {};                              // per quarter: first day, last day, number of entries
 
   for (const r of kept) {
     const day = isoDay(r.DateVolunteered);
-    const y = years[day.slice(0, 4)] ??= { first: day, last: day, entries: 0, source: sourceName };
+    const y = quarters[quarterOf(day)] ??= { first: day, last: day, entries: 0, source: sourceName };
     if (day < y.first) y.first = day;
     if (day > y.last) y.last = day;
     y.entries += 1;
@@ -135,7 +138,7 @@ function convert(rows, sites, sourceName, streams = []) {
 
   return {
     data: {
-      years, places,
+      quarters, places,
       activities: named(activities),
       columns: ['month', 'place', 'activity', 'volunteer', 'hours', 'entries'],
       streams: { places: st.places, activities: named(st.activities), rows: pack(st.totals) },
@@ -146,27 +149,27 @@ function convert(rows, sites, sourceName, streams = []) {
   };
 }
 
-// Put the chosen years of a new export into the data already on the map; other years stay as they are.
+// Put the chosen quarters of a new export into the data already on the map; the others stay as they are.
 // Volunteer numbers are random per export, so the new ones are shifted to keep the two sets apart.
-function mergeYears(old, fresh, chosen) {
+function mergeQuarters(old, fresh, chosen) {
   const none = { places: [], activities: [], rows: [] };
-  const out = { years: {}, places: [], activities: [], columns: fresh.columns, rows: [] };
+  const out = { quarters: {}, places: [], activities: [], columns: fresh.columns, rows: [] };
   // The streams table has the same shape, so it is merged the same way
-  if (fresh.streams) out.streams = mergeYears({ ...(old.streams ?? none), years: {} }, { ...fresh.streams, years: {} }, chosen);
+  if (fresh.streams) out.streams = mergeQuarters({ ...(old.streams ?? none), quarters: {} }, { ...fresh.streams, quarters: {} }, chosen);
   const shift = old.rows.reduce((m, r) => Math.max(m, r[3] + 1), 0);
   const placeNo = new Map(), activityNo = new Map();
   const add = (map, list, id, value) => { if (!map.has(id)) map.set(id, list.push(value) - 1); return map.get(id); };
   const take = (data, wanted, plus) => {
-    for (const y in data.years) if (wanted(y)) out.years[y] = { ...data.years[y], batch: (data.years[y].batch ?? 0) + plus };
+    for (const q in data.quarters) if (wanted(q)) out.quarters[q] = { ...data.quarters[q], batch: (data.quarters[q].batch ?? 0) + plus };
     for (const [m, p, a, v, h, n] of data.rows) {
-      if (!wanted(m.slice(0, 4))) continue;
+      if (!wanted(quarterOf(m))) continue;
       const act = data.activities[a];
       out.rows.push([m, add(placeNo, out.places, data.places[p], data.places[p]),
         add(activityNo, out.activities, act.name + '|' + act.group, act), v + plus, h, n]);
     }
   };
-  take(old, y => !chosen.has(y), 0);
-  take(fresh, y => chosen.has(y), shift);          // "batch" records which export a year came from
+  take(old, q => !chosen.has(q), 0);
+  take(fresh, q => chosen.has(q), shift);          // "batch" records which export a quarter came from
   return out;
 }
 
@@ -188,4 +191,4 @@ function readWorkbook(XLSX, bytes) {
   return best;
 }
 
-if (typeof module !== 'undefined') module.exports = { convert, mergeYears, readCsv, readWorkbook };
+if (typeof module !== 'undefined') module.exports = { convert, mergeQuarters, readCsv, readWorkbook };
