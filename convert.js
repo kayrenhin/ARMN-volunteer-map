@@ -47,7 +47,37 @@ function findSite(row, aliases) {
   return match(norm(row.ActivityName)) ?? NO_SITE;
 }
 
-function convert(rows, sites, sourceName) {
+/* Streams view: which entries belong, what kind of work, and which stream(s) the description names */
+const isStreamWork = r => /stream|pollutant monitoring/i.test(r.ActivityName);
+
+function streamType(r, text) {
+  if (/cleanup/i.test(r.ActivityName)) return 'Cleanup';
+  if (/pollutant/i.test(r.ActivityName) || /nitrogen|nutrient|suspended|culpep/.test(text)) return 'Nutrient study';
+  if (/bacteria|e coli|salt|salin|chloride|\b(fmr|lbr|dr|ulb|llb) ?\d/.test(text)) return 'Bacteria and salt';
+  if (/macro|invert|benthic/.test(text)) return 'Macroinvertebrates';
+  return 'Type not stated';
+}
+
+// Returns one or more places from streams.csv. Aliases are tried longest first and each match is removed
+// from the text, so "little pimmit run" is never also counted as "pimmit run".
+function findStreams(text, aliases) {
+  let left = ' ' + text + ' ';
+  const found = new Map();
+  for (const a of aliases) {
+    const hit = ' ' + a.text;                     // whole word at the start; plural or suffix allowed at the end
+    const at = a.text.length > 5 ? left.indexOf(hit) : left.indexOf(hit + ' ');
+    if (at < 0) continue;
+    left = left.slice(0, at) + ' ' + left.slice(at + hit.length);
+    for (const same of aliases) if (same.text === a.text) found.set(same.site, same);   // "dr 1 2" names two sites
+  }
+  // Naming a park beats naming only the stream it is on
+  const exact = [...found.values()].filter(a => a.exact).map(a => a.stream);
+  const keep = [...found.values()].filter(a => a.exact || !exact.includes(a.stream)).map(a => a.site);
+  return keep.length ? keep : [NO_STREAM];
+}
+const NO_STREAM = '~No stream named';
+
+function convert(rows, sites, sourceName, streams = []) {
   // Longest alias first, so "lubber run community" is tried before "lubber run"
   const aliases = sites.flatMap(s => s.aliases.split('|').map(a => ({ text: norm(a), site: s.name })))
     .sort((a, b) => b.text.length - a.text.length);
@@ -64,40 +94,80 @@ function convert(rows, sites, sourceName) {
   const personNo = new Map(people.map((p, i) => [p, i]));
 
   const places = [], activities = [], totals = new Map(), unmatched = new Map();
+  const st = { places: [], activities: [], totals: new Map() };
+  const streamAliases = streams.flatMap(s => s.aliases.split('|').map(a =>
+    ({ text: norm(a), site: s.name, stream: s.stream, exact: !!s.lat }))).sort((a, b) => b.text.length - a.text.length);
   const index = (list, value) => { let i = list.indexOf(value); if (i < 0) i = list.push(value) - 1; return i; };
-  let first = '9999', last = '0';
+  const years = {};                                 // per year: first day, last day, number of entries
 
   for (const r of kept) {
     const day = isoDay(r.DateVolunteered);
-    if (day < first) first = day;
-    if (day > last) last = day;
+    const y = years[day.slice(0, 4)] ??= { first: day, last: day, entries: 0, source: sourceName };
+    if (day < y.first) y.first = day;
+    if (day > y.last) y.last = day;
+    y.entries += 1;
     const site = findSite(r, aliases);
     if (site === NO_SITE && r['FF - Location']) {
       const t = String(r['FF - Location']).trim();
       unmatched.set(t, (unmatched.get(t) ?? 0) + r.HoursWorked);
     }
     // Add up hours per month + place + activity + person
-    const key = [day.slice(0, 7), index(places, site),
-      index(activities, r.ActivityName.trim() + '|' + GROUPS[r.ActivityReportGroupName]),
-      personNo.get(norm(r.FirstName + ' ' + r.LastName))].join(',');
-    const t = totals.get(key) ?? [0, 0];
-    t[0] += r.HoursWorked; t[1] += 1;
-    totals.set(key, t);
+    const person = personNo.get(norm(r.FirstName + ' ' + r.LastName));
+    const add = (into, p, a, h) => {
+      const key = [day.slice(0, 7), p, a, person].join(','), t = into.get(key) ?? [0, 0];
+      t[0] += h; t[1] += 1;
+      into.set(key, t);
+    };
+    add(totals, index(places, site), index(activities, r.ActivityName.trim() + '|' + GROUPS[r.ActivityReportGroupName]), r.HoursWorked);
+
+    // Streams view: the description is read here for a stream name and then dropped, never saved
+    if (streams.length && isStreamWork(r)) {
+      const text = norm([r['FF - Description'], r['FF - Location'], /pollutant/i.test(r.ActivityName) ? r.ActivityName : ''].join(' '));
+      const kind = streamType(r, text), names = findStreams(text, streamAliases);
+      for (const n of names) add(st.totals, index(st.places, n), index(st.activities, kind + '|' + kind), r.HoursWorked / names.length);
+    }
   }
+  const pack = map => [...map].map(([k, [h, n]]) => {
+    const [m, p, a, v] = k.split(',');
+    return [m, +p, +a, +v, Math.round(h * 100) / 100, n];
+  });
+  const named = list => list.map(a => { const [name, group] = a.split('|'); return { name, group }; });
 
   return {
     data: {
-      source: sourceName, first, last, entries: kept.length, places,
-      activities: activities.map(a => { const [name, group] = a.split('|'); return { name, group }; }),
+      years, places,
+      activities: named(activities),
       columns: ['month', 'place', 'activity', 'volunteer', 'hours', 'entries'],
-      rows: [...totals].map(([k, [h, n]]) => {
-        const [m, p, a, v] = k.split(',');
-        return [m, +p, +a, +v, Math.round(h * 100) / 100, n];
-      })
+      streams: { places: st.places, activities: named(st.activities), rows: pack(st.totals) },
+      rows: pack(totals)
     },
     skipped: rows.length - kept.length,
     unmatched: [...unmatched].sort((a, b) => b[1] - a[1])   // shown to the person updating, never saved
   };
+}
+
+// Put the chosen years of a new export into the data already on the map; other years stay as they are.
+// Volunteer numbers are random per export, so the new ones are shifted to keep the two sets apart.
+function mergeYears(old, fresh, chosen) {
+  const none = { places: [], activities: [], rows: [] };
+  const out = { years: {}, places: [], activities: [], columns: fresh.columns, rows: [] };
+  // The streams table has the same shape, so it is merged the same way
+  if (fresh.streams) out.streams = mergeYears({ ...(old.streams ?? none), years: {} }, { ...fresh.streams, years: {} }, chosen);
+  const shift = old.rows.reduce((m, r) => Math.max(m, r[3] + 1), 0);
+  const placeNo = new Map(), activityNo = new Map();
+  const add = (map, list, id, value) => { if (!map.has(id)) map.set(id, list.push(value) - 1); return map.get(id); };
+  const take = (data, wanted, plus) => {
+    for (const y in data.years) if (wanted(y)) out.years[y] = { ...data.years[y], batch: (data.years[y].batch ?? 0) + plus };
+    for (const [m, p, a, v, h, n] of data.rows) {
+      if (!wanted(m.slice(0, 4))) continue;
+      const act = data.activities[a];
+      out.rows.push([m, add(placeNo, out.places, data.places[p], data.places[p]),
+        add(activityNo, out.activities, act.name + '|' + act.group, act), v + plus, h, n]);
+    }
+  };
+  take(old, y => !chosen.has(y), 0);
+  take(fresh, y => chosen.has(y), shift);          // "batch" records which export a year came from
+  return out;
 }
 
 function isoDay(d) {
@@ -118,4 +188,4 @@ function readWorkbook(XLSX, bytes) {
   return best;
 }
 
-if (typeof module !== 'undefined') module.exports = { convert, readCsv, readWorkbook };
+if (typeof module !== 'undefined') module.exports = { convert, mergeYears, readCsv, readWorkbook };

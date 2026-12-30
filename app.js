@@ -3,28 +3,47 @@
 'use strict';
 
 /* 1. Settings ------------------------------------------------------------ */
-const COLORS = { 'Stewardship': '#12703c', 'Education': '#d97a14', 'Citizen science': '#3f63d6' };
+// Two views of the same export. Everything below works on whichever one is showing.
+const VIEWS = {
+  all: {
+    title: 'Where ARMN volunteers work', note: 'Field service only; training and chapter admin are not included.',
+    colors: { 'Stewardship': '#12703c', 'Education': '#d97a14', 'Citizen science': '#3f63d6' },
+    biggest: 34,                                              // radius in pixels of the busiest site
+    area: 'jurisdiction', areaLabel: 'Jurisdiction', areaAll: 'All jurisdictions',
+    list: 'Sites by hours', find: 'Find a site', count: 'Mapped sites', share: 'Hours on map', sizes: [20, 100, 300],
+    off: 'are not on the map', offText: 'These entries were logged without a place that can be pinned, so the map cannot show them. They count in the totals above.'
+  },
+  streams: {
+    title: 'ARMN stream work', note: 'Stream monitoring, the Gulf Branch nutrient study and stream cleanups.',
+    colors: { 'Macroinvertebrates': '#12703c', 'Bacteria and salt': '#d97a14', 'Nutrient study': '#7a3fa8', 'Cleanup': '#2a78d6', 'Type not stated': '#76827c' },
+    biggest: 17,                                              // smaller, so the stream lines stay visible
+    area: 'stream', areaLabel: 'Stream', areaAll: 'All streams',
+    list: 'Streams by hours', find: 'Find a stream', count: 'Streams', share: 'Hours with a stream', sizes: [5, 20, 60],
+    off: 'do not name a stream', offText: 'Nothing in these entries says which stream the work was on. They count in the totals above.'
+  }
+};
+let view = location.hash === '#streams' ? 'streams' : 'all', V = VIEWS[view], COLORS = V.colors;
+const STREAM_BLUE = '#2f7fa3';
 const HOME_VIEW = [[38.822, -77.175], [38.932, -77.045]];     // Arlington and Alexandria
 const REGION_VIEW = [[38.63, -77.54], [39.06, -76.98]];       // Manassas to Mason Neck to Great Falls
-const BIGGEST = 34;                                           // radius in pixels of the busiest site
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const $ = id => document.getElementById(id);
 const num = n => Math.round(n).toLocaleString('en-US');
 const hrs = n => (n < 10 ? Math.round(n * 10) / 10 : num(n)) + ' h';
 const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 
-let data, sites, siteByName;       // filled in by start()
-let maxHours = 1;                  // hours at the busiest site with no filter: fixes the circle scale
-const pick = { groups: new Set(Object.keys(COLORS)), activity: '', jurisdiction: '', month: '' };
+let data, siteLists, sites, siteByName;       // filled in by start()
+let maxHours = 1;                  // hours at the busiest site: fixes the circle scale (see setScale)
+const pick = { groups: new Set(Object.keys(COLORS)), activity: '', jurisdiction: '', year: '', month: '' };
 
 /* 2. Load files ----------------------------------------------------------- */
 const get = (file, kind) => fetch(file).then(r => { if (!r.ok) throw new Error(file + ' did not load'); return r[kind](); });
 
 async function start() {
   try {
-    const [csv, json] = await Promise.all([get('sites.csv', 'text'), get('data.json', 'json')]);
-    sites = readCsv(csv);
-    siteByName = new Map(sites.map(s => [s.name, s]));
+    const [csv, streamCsv, lines, json] = await Promise.all([get('sites.csv', 'text'), get('streams.csv', 'text'), get('streams.geojson', 'json'), get('data.json', 'json')]);
+    siteLists = { all: readCsv(csv), streams: readCsv(streamCsv) };
+    addStreams(lines);
     use(json);
     map.fitBounds(HOME_VIEW);
     drawBaseMap();
@@ -35,16 +54,41 @@ async function start() {
 // Switch the page to a data set (the shipped file, a saved update, or a file just chosen)
 function use(next) {
   data = next;
-  data.table = data.rows.map(([month, place, activity, volunteer, hours, entries]) => ({
-    month, place: data.places[place], activity: data.activities[activity].name,
-    group: data.activities[activity].group, volunteer, hours, entries
+  if (!data.years) {                 // data saved before the year filter existed: one export
+    data.years = {};
+    for (const r of data.rows) (data.years[r[0].slice(0, 4)] ??= { first: data.first, last: data.last, entries: 0 }).entries += r[5];
+  }
+  setView();
+}
+
+// Point the page at one of the two views: its table, its list of places, its colors and its words
+function setView() {
+  V = VIEWS[view]; COLORS = V.colors;
+  sites = siteLists[view];
+  siteByName = new Map(sites.map(s => [s.name, s]));
+  const t = view === 'streams' ? data.streams ?? { places: [], activities: [], rows: [] } : data;
+  data.kinds = t.activities;
+  data.table = t.rows.map(([month, place, activity, volunteer, hours, entries]) => ({
+    month, year: month.slice(0, 4), place: t.places[place], activity: t.activities[activity].name,
+    group: t.activities[activity].group, volunteer, hours, entries
   }));
-  const bySite = sum(data.table.filter(r => siteByName.has(r.place)), r => r.place);
-  maxHours = Math.max(1, ...bySite.values());
-  if (!data.activities.some(a => a.name === pick.activity)) pick.activity = '';
+  Object.assign(pick, { groups: new Set(Object.keys(COLORS)), activity: '', jurisdiction: '' });
+  $('title').textContent = V.title; $('l-area').textContent = V.areaLabel; $('listtitle').textContent = V.list;
+  $('offtext').textContent = V.offText; $('search').placeholder = V.find; $('search').value = '';
+  document.body.className = view;
+  $('l-activity').hidden = view === 'streams';
+  for (const v in VIEWS) $('v-' + v).toggleAttribute('aria-current', v === view);
+  map.closePopup();
+  if (!data.years[pick.year]) pick.year = '';
   pick.month = '';
-  fillSelects();
+  setScale(); fillSelects();
   draw();
+}
+
+// Circle scale. One year: the busiest site in ANY single year, so years can be compared by eye.
+function setScale() {
+  const bySite = sum(data.table.filter(r => siteByName.get(r.place)?.lat), r => pick.year ? r.place + r.year : r.place);
+  maxHours = Math.max(1, ...bySite.values());
 }
 
 /* 3. Base map --------------------------------------------------------------- */
@@ -92,9 +136,12 @@ function sum(rows, by) {                     // total hours per value of by(row)
 const keep = (r, skip) =>
   (skip === 'groups' || pick.groups.has(r.group)) &&
   (!pick.activity || r.activity === pick.activity) &&
-  (!pick.jurisdiction || siteByName.get(r.place)?.jurisdiction === pick.jurisdiction) &&
+  (!pick.jurisdiction || siteByName.get(r.place)?.[V.area] === pick.jurisdiction) &&
+  (skip === 'year' || !pick.year || r.year === pick.year) &&
   (skip === 'month' || !pick.month || r.month === pick.month);
-const people = rows => new Set(rows.map(r => r.volunteer)).size;
+// Volunteers can only be counted within one export, because the random numbers change each time.
+// Returns null when the rows mix years that came from different exports.
+const people = rows => new Set(rows.map(r => data.years[r.year].batch ?? 0)).size > 1 ? null : new Set(rows.map(r => r.volunteer)).size;
 const ranked = m => [...m].sort((a, b) => b[1] - a[1]);
 const splitBar = (rows, full) => {           // bar split by type of work; full = hours that fill the width
   const g = sum(rows, r => r.group);
@@ -115,13 +162,15 @@ function draw() {
   const mappedHours = mapped.reduce((s, x) => s + x[1], 0);
 
   const date = d => { const [y, m, day] = d.split('-'); return `${MONTHS[m - 1]} ${+day}, ${y}`; };
-  $('period').textContent = `${date(data.first)} to ${date(data.last)}. Field service only; training and chapter admin are not included.`;
-  $('figures').innerHTML = [['Hours', num(total)], ['Volunteers', num(people(rows))], ['Mapped sites', mapped.length],
-    ['Hours on map', total ? Math.round(mappedHours / total * 100) + '%' : '0%']]
+  const span = Object.entries(data.years).filter(([y]) => !pick.year || y === pick.year).map(x => x[1]);
+  $('period').textContent = `${date(span.map(y => y.first).sort()[0])} to ${date(span.map(y => y.last).sort().at(-1))}. ${V.note}`;
+  $('figures').innerHTML = [['Hours', num(total)], people(rows) === null ? ['Volunteers (pick a year)', '–'] : ['Volunteers', num(people(rows))], [V.count, view === 'streams' ? new Set(mapped.map(([p]) => siteByName.get(p).stream)).size : mapped.length],
+    [V.share, total ? Math.round(mappedHours / total * 100) + '%' : '0%']]
     .map(([t, d]) => `<div><dt>${t}</dt><dd>${d}</dd></div>`).join('');
 
-  drawCircles(mapped);
-  drawMonths();
+  drawCircles(mapped.filter(([p]) => siteByName.get(p).lat));
+  drawStreams(rows);
+  drawTime();
   drawSiteList(mapped);
   drawOffMap(rows.filter(r => !siteByName.has(r.place)), total);
 }
@@ -133,36 +182,96 @@ function drawCircles(mapped) {
     const s = siteByName.get(name), rows = siteRows.get(name);
     const lead = ranked(sum(rows, r => r.group))[0][0];
     const c = L.circleMarker([+s.lat, +s.lon], {
-      radius: Math.max(4, BIGGEST * Math.sqrt(hours / maxHours)),       // area, not radius, shows hours
+      radius: Math.max(4, V.biggest * Math.sqrt(hours / maxHours)),       // area, not radius, shows hours
       color: '#fff', weight: 1.5, fillColor: COLORS[lead], fillOpacity: .82
     }).bindTooltip(`${esc(name)}: ${hrs(hours)}`).bindPopup(() => popup(s, rows, hours), { autoPanPaddingTopLeft: [50, 12], autoPanPaddingBottomRight: [12, 70] });
     c.siteName = name;
     circles.addLayer(c); circleOf.set(name, c);
   }
   if (open) circleOf.get(open)?.openPopup();
-  const size = h => { const d = 2 * Math.max(4, BIGGEST * Math.sqrt(h / maxHours)); return `<div><span class="w"><b style="width:${d}px;height:${d}px"></b></span>${h} h</div>`; };
-  key.getContainer().innerHTML = '<strong>Circle area = hours</strong>' + [20, 100, 300].filter(h => h <= maxHours).map(size).join('') + '<p>Color: largest type of work</p>';
+  const size = h => { const d = 2 * Math.max(4, V.biggest * Math.sqrt(h / maxHours)); return `<div><span class="w"><b style="width:${d}px;height:${d}px"></b></span>${h} h</div>`; };
+  key.getContainer().innerHTML = '<strong>Circle area = hours</strong>' + V.sizes.filter(h => h <= maxHours).map(size).join('') + `<p>Color: largest type of work${view === 'streams' ? '<br>Line width: hours on the stream' : ''}</p>`;
 }
 
 function popup(s, rows, hours) {
   const acts = ranked(sum(rows, r => r.activity)), n = rows.reduce((t, r) => t + r.entries, 0), v = people(rows);
-  return `<h3>${esc(s.name)}</h3><p>${esc(s.jurisdiction)}${s.accuracy === 'approximate' ? ', approximate position' : ''}</p>
-    <p><strong>${hrs(hours)}</strong> from ${v} volunteer${v > 1 ? 's' : ''} in ${n} log ${n > 1 ? 'entries' : 'entry'}</p>
+  return `<h3>${esc(s.name)}</h3><p>${esc(s[V.area])}${s.accuracy === 'approximate' ? ', approximate position' : ''}</p>
+    <p><strong>${hrs(hours)}</strong> ${v === null ? '' : `from ${v} volunteer${v > 1 ? 's' : ''} `}in ${n} log ${n > 1 ? 'entries' : 'entry'}</p>
     <div class="rows">${acts.slice(0, 5).map(([a, h]) => `<div><span>${esc(a)}</span><span>${hrs(h)}</span>${splitBar(rows.filter(r => r.activity === a), acts[0][1])}</div>`).join('')}
     ${acts.length > 5 ? `<div>and ${acts.length - 5} more activit${acts.length > 6 ? 'ies' : 'y'}</div>` : ''}</div>`;
 }
 
-function drawMonths() {
-  const rows = data.table.filter(r => keep(r, 'month')), months = [...new Set(data.table.map(r => r.month))].sort();
-  const byMonth = sum(rows, r => r.month), top = Math.max(1, ...byMonth.values());
-  $('months').innerHTML = months.map(m => {
-    const g = sum(rows.filter(r => r.month === m), r => r.group), name = MONTHS[m.slice(5) - 1];
-    return `<button type="button" id="m${m}" data-month="${m}" aria-pressed="${pick.month === m}" title="${name} ${m.slice(0, 4)}: ${hrs(byMonth.get(m) ?? 0)}" aria-label="${name} ${m.slice(0, 4)}, ${hrs(byMonth.get(m) ?? 0)}">
-      ${Object.keys(COLORS).filter(k => g.get(k)).map(k => `<i style="--c:${COLORS[k]};height:${g.get(k) / top * 92}px"></i>`).join('')}${months.length > 12 ? name[0] : name}</button>`;
+/* Streams view: one line per stream, as wide as its hours */
+const lineOf = new Map(), lineLayer = L.layerGroup(), nameLayer = L.layerGroup();
+let streamRows = new Map();
+function addStreams(geojson) {
+  map.createPane('streams').style.zIndex = 390;                       // above roads, below circles
+  for (const f of geojson.features) {
+    const name = f.properties.name, path = f.geometry.coordinates.map(([x, y]) => [y, x]);
+    const line = L.polyline(path, { pane: 'streams', renderer: L.svg({ pane: 'streams', padding: .5 }), color: STREAM_BLUE, lineCap: 'round', lineJoin: 'round' })
+      .bindTooltip('', { sticky: true }).bindPopup(() => streamPopup(name), { autoPanPaddingTopLeft: [50, 12], autoPanPaddingBottomRight: [12, 70] });
+    lineOf.set(name, line); lineLayer.addLayer(line);
+    const [x, y] = f.properties.label;
+    nameLayer.addLayer(L.marker([y, x], { interactive: false, keyboard: false, icon: L.divIcon({ className: 'place water', html: esc(name), iconSize: null }) }));
+  }
+}
+function drawStreams(rows) {
+  const on = view === 'streams';
+  for (const l of [lineLayer, nameLayer]) on ? map.addLayer(l) : map.removeLayer(l);
+  if (!on) return;
+  streamRows = new Map();
+  for (const r of rows) {
+    const s = siteByName.get(r.place)?.stream;
+    if (s) streamRows.set(s, [...(streamRows.get(s) ?? []), r]);
+  }
+  const hours = s => (streamRows.get(s) ?? []).reduce((t, r) => t + r.hours, 0);
+  const top = Math.max(1, ...[...lineOf.keys()].map(hours));
+  for (const [name, line] of lineOf) {
+    const h = hours(name);
+    line.setStyle({ weight: h ? 3 + 11 * h / top : 2, opacity: h ? .85 : .5 });
+    line.setTooltipContent(`${esc(name)}: ${h ? hrs(h) : 'no hours logged'}`);
+  }
+}
+function streamPopup(name) {
+  const rows = streamRows.get(name) ?? [], hours = rows.reduce((t, r) => t + r.hours, 0);
+  if (!rows.length) return `<h3>${esc(name)}</h3><p>No hours logged with these filters.</p>`;
+  const kinds = ranked(sum(rows, r => r.group)), places = ranked(sum(rows, r => r.place)), v = people(rows);
+  return `<h3>${esc(name)}</h3><p><strong>${hrs(hours)}</strong>${v === null ? '' : ` from ${v} volunteer${v > 1 ? 's' : ''}`}</p>
+    <div class="rows">${kinds.map(([k, h]) => `<div><span>${esc(k)}</span><span>${hrs(h)}</span>${splitBar(rows.filter(r => r.group === k), kinds[0][1])}</div>`).join('')}</div>
+    <p style="margin-top:10px">${places.map(([p, h]) => `${esc(p.replace(name + ' (place', '(place').replace(/^\(place not stated\)/, 'Place not stated'))}: ${hrs(h)}`).join('<br>')}</p>`;
+}
+function drawStreamList() {
+  const q = $('search').value.trim().toLowerCase();
+  const list = ranked(new Map([...streamRows].map(([s, r]) => [s, r.reduce((t, x) => t + x.hours, 0)]))), top = list[0]?.[1] ?? 1;
+  $('sites').innerHTML = list.filter(([s]) => s.toLowerCase().includes(q)).map(([s, h]) =>
+    `<li><button type="button" data-stream="${esc(s)}"><span>${esc(s)}</span><span>${hrs(h)}</span>${splitBar(streamRows.get(s), top)}</button></li>`).join('')
+    || '<li>No stream matches these filters.</li>';
+}
+function showStream(name) {
+  const line = lineOf.get(name), dots = [...circleOf].filter(([p]) => siteByName.get(p).stream === name).map(x => x[1]);
+  if (line) { map.fitBounds(line.getBounds(), { padding: [40, 40], maxZoom: 15, animate: false }); line.openPopup(); }
+  else if (dots.length) { map.setView(dots[0].getLatLng(), 13, { animate: false }); L.popup().setLatLng(dots[0].getLatLng()).setContent(streamPopup(name)).openOn(map); }
+  if (innerWidth <= 860) $('mapbox').scrollIntoView({ block: 'center' });
+}
+
+// One bar per year when several years are showing, otherwise one bar per month
+function drawTime() {
+  const years = Object.keys(data.years).sort(), byYear = !pick.year && years.length > 1, unit = byYear ? 'year' : 'month';
+  const rows = data.table.filter(r => keep(r, 'month'));
+  const bars = byYear ? years : [...new Set(data.table.filter(r => !pick.year || r.year === pick.year).map(r => r.month))].sort();
+  const totals = sum(rows, r => r[unit]), top = Math.max(1, ...totals.values());
+  $('charttitle').textContent = byYear ? 'Hours by year' : `Hours by month, ${pick.year || years[0]}`;
+  $('charthint').textContent = byYear ? 'Select a year to see its months.' : 'Select a month to filter the map.';
+  $('months').innerHTML = bars.map(b => {
+    const g = sum(rows.filter(r => r[unit] === b), r => r.group), short = byYear ? b : MONTHS[b.slice(5) - 1];
+    const text = `${byYear ? b : short + ' ' + b.slice(0, 4)}, ${hrs(totals.get(b) ?? 0)}`;
+    return `<button type="button" id="t${b}" data-${unit}="${b}" aria-pressed="${pick[unit] === b}" title="${text}" aria-label="${text}">
+      ${Object.keys(COLORS).filter(k => g.get(k)).map(k => `<i style="--c:${COLORS[k]};height:${g.get(k) / top * 92}px"></i>`).join('')}${short}</button>`;
   }).join('');
 }
 
 function drawSiteList(mapped) {
+  if (view === 'streams') return drawStreamList();
   const q = $('search').value.trim().toLowerCase(), top = mapped[0]?.[1] ?? 1;
   const list = mapped.filter(([n]) => n.toLowerCase().includes(q));
   $('sites').innerHTML = list.map(([n, h]) =>
@@ -173,7 +282,7 @@ function drawSiteList(mapped) {
 function drawOffMap(rows, total) {
   const off = rows.reduce((s, r) => s + r.hours, 0), acts = ranked(sum(rows, r => r.activity));
   $('offmap').hidden = !off;
-  $('offtitle').textContent = `${num(off)} of ${num(total)} hours are not on the map`;
+  $('offtitle').textContent = `${num(off)} of ${num(total)} hours ${V.off}`;
   $('offlist').innerHTML = acts.slice(0, 12).map(([a, h]) =>
     `<div><span>${esc(a)}</span><span>${hrs(h)}</span>${splitBar(rows.filter(r => r.activity === a), acts[0][1])}</div>`).join('')
     + (acts.length > 12 ? `<div>${acts.length - 12} other activities<span>${hrs(acts.slice(12).reduce((s, x) => s + x[1], 0))}</span></div>` : '');
@@ -185,8 +294,9 @@ function fillSelects() {
     el.innerHTML = `<option value="">${first}</option>` + list.sort().map(x => `<option>${esc(x)}</option>`).join('');
     el.value = value;
   };
-  fill($('activity'), 'All activities', data.activities.filter(a => pick.groups.has(a.group)).map(a => a.name), pick.activity);
-  fill($('jurisdiction'), 'All jurisdictions', [...new Set(sites.map(s => s.jurisdiction))], pick.jurisdiction);
+  fill($('year'), 'All years', Object.keys(data.years), pick.year);
+  fill($('activity'), 'All activities', data.kinds.filter(a => pick.groups.has(a.group)).map(a => a.name), pick.activity);
+  fill($('jurisdiction'), V.areaAll, [...new Set(sites.map(s => s[V.area]))], pick.jurisdiction);
   $('groups').innerHTML = Object.entries(COLORS).map(([g, c]) =>
     `<button type="button" data-group="${g}" aria-pressed="${pick.groups.has(g)}" style="--c:${c}"><i></i>${g}</button>`).join('');
 }
@@ -194,51 +304,77 @@ $('groups').onclick = e => {
   const g = e.target.closest('button')?.dataset.group; if (!g) return;
   pick.groups.has(g) ? pick.groups.delete(g) : pick.groups.add(g);
   if (!pick.groups.size) pick.groups = new Set(Object.keys(COLORS));      // never leave an empty map
-  if (!data.activities.some(a => a.name === pick.activity && pick.groups.has(a.group))) pick.activity = '';
+  if (!data.kinds.some(a => a.name === pick.activity && pick.groups.has(a.group))) pick.activity = '';
   fillSelects(); draw();
   document.querySelector(`[data-group="${g}"]`).focus();
 };
 $('activity').onchange = e => { pick.activity = e.target.value; draw(); };
 $('jurisdiction').onchange = e => { pick.jurisdiction = e.target.value; draw(); };
+function pickYear(y) { pick.year = y; pick.month = ''; $('year').value = y; setScale(); draw(); }
+$('year').onchange = e => pickYear(e.target.value);
 $('months').onclick = e => {
-  const m = e.target.closest('button')?.dataset.month; if (!m) return;
-  pick.month = pick.month === m ? '' : m; draw(); $('m' + m)?.focus();
+  const { year, month } = e.target.closest('button')?.dataset ?? {};
+  if (year) { pickYear(year); $('year').focus({ preventScroll: true }); }
+  if (month) { pick.month = pick.month === month ? '' : month; draw(); $('t' + month)?.focus(); }
 };
 $('reset').onclick = () => {
-  Object.assign(pick, { groups: new Set(Object.keys(COLORS)), activity: '', jurisdiction: '', month: '' });
-  $('search').value = ''; fillSelects(); draw();
+  Object.assign(pick, { groups: new Set(Object.keys(COLORS)), activity: '', jurisdiction: '', year: '', month: '' });
+  $('search').value = ''; setScale(); fillSelects(); draw();
 };
 $('search').oninput = () => draw();
 $('sites').onclick = e => {
-  const n = e.target.closest('button')?.dataset.site; if (!n) return;
+  const { site: n, stream } = e.target.closest('button')?.dataset ?? {};
+  if (stream) return showStream(stream);
+  if (!n) return;
   const c = circleOf.get(n);
   map.setView(c.getLatLng(), Math.max(map.getZoom(), 14), { animate: false });
   c.openPopup();
   if (innerWidth <= 860) $('mapbox').scrollIntoView({ block: 'center' });
 };
+addEventListener('hashchange', () => {
+  const next = location.hash === '#streams' ? 'streams' : 'all';
+  if (next === view || !data) return;
+  view = next; setView(); map.fitBounds(HOME_VIEW);
+});
 $('home').onclick = () => { map.closePopup(); map.fitBounds(HOME_VIEW); };
 $('all').onclick = () => { map.closePopup(); map.fitBounds(REGION_VIEW); };
 new ResizeObserver(() => map.invalidateSize()).observe($('map'));
 
 /* 7. Updating ----------------------------------------------------------------------- */
-let pending = null, store = null;
+let pending = null, store = null, before = null;     // before = the data on the map when a file was chosen
 
 $('file').onchange = async e => {
   const file = e.target.files[0]; if (!file) return;
-  $('status').textContent = 'Reading the file…'; $('report').textContent = ''; $('actions').hidden = true;
+  $('status').textContent = 'Reading the file…'; $('report').textContent = $('yearpick').textContent = ''; $('actions').hidden = true;
   try {
     await loadExcelReader();
-    const result = convert(readWorkbook(XLSX, await file.arrayBuffer()), sites, file.name);
-    pending = result.data;
-    use(structuredClone(pending));
-    const h = pending.rows.reduce((s, r) => s + r[4], 0);
-    $('status').textContent = `Showing ${num(pending.entries)} entries and ${num(h)} hours from this file, on this screen only. ${num(result.skipped)} rows were left out (training, chapter admin or incomplete).`;
+    const result = convert(readWorkbook(XLSX, await file.arrayBuffer()), siteLists.all, file.name, siteLists.streams);
+    before ??= data;
+    chooseYears(result.data);
+    $('status').textContent += ` ${num(result.skipped)} rows in the file were left out (training, chapter admin or incomplete).`;
     $('report').innerHTML = result.unmatched.length ? `<h2>Places typed in the export but not in sites.csv</h2>
       <p>Add a row, or an alias on an existing row, for any that matter. This list is not saved.</p>
       <ul>${result.unmatched.slice(0, 60).map(([t, x]) => `<li>${esc(t)}: ${hrs(x)}</li>`).join('')}</ul>` : '';
-    $('actions').hidden = false;
   } catch (err) { $('status').textContent = 'That file could not be used. ' + err.message; }
 };
+
+// One tick box per year in the file. A year starts unticked when the file holds under half the hours
+// already on the map, because that is usually a few stray entries and not the whole year.
+function chooseYears(fresh) {
+  const total = (d, y) => d.rows.reduce((s, r) => s + (r[0].startsWith(y) ? r[4] : 0), 0);
+  const list = Object.keys(fresh.years).sort().map(y => ({ y, now: total(before, y), next: total(fresh, y) }));
+  $('yearpick').innerHTML = list.map(({ y, now, next }) => `<label><input type="checkbox" value="${y}" ${next >= now / 2 ? 'checked' : ''}>
+    <span>${now ? `Replace ${y}: ${num(now)} h now, ${num(next)} h in this file` : `Add ${y}: ${num(next)} h`}</span></label>`).join('');
+  const apply = () => {
+    const chosen = new Set([...$('yearpick').querySelectorAll(':checked')].map(c => c.value));
+    pending = chosen.size ? mergeYears(before, fresh, chosen) : null;
+    use(pending ? structuredClone(pending) : before);
+    $('actions').hidden = !pending;
+    $('status').textContent = pending ? 'Showing the result on this screen only.' : 'No year is ticked, so nothing changes.';
+  };
+  $('yearpick').onchange = apply;
+  apply();
+}
 
 function loadExcelReader() {           // SheetJS is only fetched when somebody updates the data
   if (window.XLSX) return;
@@ -253,6 +389,7 @@ function loadExcelReader() {           // SheetJS is only fetched when somebody 
 // data.json, for hosting on GitHub Pages: replace the old file with this one
 $('download').onclick = async () => {
   const text = JSON.stringify(pending);
+  before = null;                     // a second file chosen now builds on this result
   try {
     if (window.claude) {
       const d = await claude.use('downloads');
@@ -291,7 +428,7 @@ $('publish').onclick = async () => {
     const parts = Math.ceil(rows.length / size);
     for (let i = 0; i < parts; i++) await store.doc(`versions/${version}-${i}`).set({ rows: JSON.stringify(rows.slice(i * size, (i + 1) * size)) });
     await store.doc('dataset/current').set({ version, parts, about: JSON.stringify(about) });
-    pending = null;
+    pending = before = null; $('yearpick').textContent = '';
     $('status').textContent = 'Saved. Everyone who opens this map now sees this data.';
     $('actions').hidden = true;
     if (old) for (let i = 0; i < old.parts; i++) store.doc(`versions/${old.version}-${i}`).delete().catch(() => {});
